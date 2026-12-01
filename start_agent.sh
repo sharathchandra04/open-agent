@@ -49,16 +49,16 @@ get_env() { grep -E "^$1=." .env 2>/dev/null | tail -1 | cut -d= -f2-; }
 have() {  # var — set in environment or .env, and not a template placeholder
   local v="${!1:-}"
   [ -z "$v" ] && v="$(get_env "$1")"
-  case "$v" in ""|*xxxx*|987654321) return 1 ;; *) return 0 ;; esac
+  case "$v" in ""|*xxxx*|your-*|*-here|987654321|123456789|123456) return 1 ;; *) return 0 ;; esac
 }
 
 show_format() {
   cat <<'EOF'
 Expected .env format (template: .env.example — copy it and fill in):
 
-  GROQ_API_KEY=gsk_...              free key: console.groq.com -> API Keys
-  TELEGRAM_BOT_TOKEN=123456:AAE...  from @BotFather -> /newbot
-  TELEGRAM_CHAT_ID=987654321        from @userinfobot (your numeric id)
+  GROQ_API_KEY=your-groq-api-key-here      free key: console.groq.com -> API Keys
+  TELEGRAM_BOT_TOKEN=your-telegram-bot-token-here  from @BotFather -> /newbot
+  TELEGRAM_CHAT_ID=your-chat-id-here        from @userinfobot (your numeric id)
 
 Optional lines: TELEGRAM_SECRET=<passphrase>  MODEL=<model override>
 EOF
