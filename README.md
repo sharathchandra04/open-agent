@@ -180,6 +180,33 @@ python encrypt.py --decrypt "enc:..."   # decrypt a reply
   against the Python implementation with node v24. Open it directly or
   with `python -m http.server` — WebCrypto needs a secure context.
 
+## Run forever
+
+`run_forever.sh` keeps the agent alive, restarting it after crashes and
+logging to `logs/forever-YYYY-MM-DD.log`:
+
+```bash
+bash run_forever.sh            # foreground (Ctrl+C stops)
+bash run_forever.sh --tmux     # detached tmux session "open-agent"
+tmux attach -t open-agent      # watch it (detach: Ctrl+B then D)
+tmux kill-session -t open-agent  # stop it
+```
+
+Two modes, picked automatically:
+
+- **Telegram mode** — if `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are
+  in `.env`, the Telegram bot runs forever: message the bot from your
+  phone, each message becomes one agent task.
+- **Prompts-watcher mode** — otherwise it watches `prompts.txt` every
+  30s. Add a line any time; it runs once, in order. Finished prompts are
+  remembered in `.prompts_done` (line hashes), so nothing runs twice.
+  To retry a failed prompt, delete its hash from `.prompts_done`
+  (failures are in `runs/<date-time>/summary.txt`).
+
+WSL stops when Windows sleeps, and so does the agent — keep the laptop
+plugged in and set sleep to "Never" while plugged in
+(`powercfg /change standby-timeout-ac 0` in a Windows terminal).
+
 ## Safety rules (enforced, not just agreed)
 
 - Agent writes only inside `tools/` — enforced in `write_file.py`.

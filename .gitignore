@@ -4,3 +4,6 @@ state.json
 .venv/
 .env
 runs/
+.prompts_done
+.pending_prompts.txt
+logs/
