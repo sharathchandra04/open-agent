@@ -180,32 +180,36 @@ python encrypt.py --decrypt "enc:..."   # decrypt a reply
   against the Python implementation with node v24. Open it directly or
   with `python -m http.server` — WebCrypto needs a secure context.
 
-## Run forever
+## Run forever (Telegram prompts)
 
-`run_forever.sh` keeps the agent alive, restarting it after crashes and
-logging to `logs/forever-YYYY-MM-DD.log`:
+One command starts the agent with Telegram as its prompt source:
 
 ```bash
-bash run_forever.sh            # foreground (Ctrl+C stops)
-bash run_forever.sh --tmux     # detached tmux session "open-agent"
-tmux attach -t open-agent      # watch it (detach: Ctrl+B then D)
-tmux kill-session -t open-agent  # stop it
+bash start_agent.sh               # detached tmux session "open-agent"
+bash start_agent.sh --foreground  # in this terminal (Ctrl+C stops)
+tmux attach -t open-agent         # watch it (detach: Ctrl+B then D)
+tmux kill-session -t open-agent   # stop it
 ```
 
-Two modes, picked automatically:
+First run asks once for anything missing in `.env` — the free Groq key,
+the Telegram bot token (@BotFather → /newbot), and your chat id
+(@userinfobot) — and saves them to `.env` (git-ignored, chmod 600).
+Then the bot polls Telegram forever: each message you send becomes one
+agent task running in the agent's Python PTY terminal, and the reply
+comes back in the same chat. `telegram_bot.py` and `agent.py` both load
+`.env` themselves, so `python telegram_bot.py` also works standalone.
 
-- **Telegram mode** — if `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are
-  in `.env`, the Telegram bot runs forever: message the bot from your
-  phone, each message becomes one agent task.
-- **Prompts-watcher mode** — otherwise it watches `prompts.txt` every
-  30s. Add a line any time; it runs once, in order. Finished prompts are
-  remembered in `.prompts_done` (line hashes), so nothing runs twice.
-  To retry a failed prompt, delete its hash from `.prompts_done`
-  (failures are in `runs/<date-time>/summary.txt`).
+Underneath, `run_forever.sh` does the keeping-alive: it restarts the bot
+5s after any crash and logs to `logs/forever-YYYY-MM-DD.log`. With no
+Telegram token in `.env`, `run_forever.sh` instead watches `prompts.txt`
+every 30s and runs each new line once (finished lines are remembered in
+`.prompts_done` by hash; delete a hash to retry a failed prompt).
 
 WSL stops when Windows sleeps, and so does the agent — keep the laptop
-plugged in and set sleep to "Never" while plugged in
-(`powercfg /change standby-timeout-ac 0` in a Windows terminal).
+plugged in and set "Make my device sleep after" to Never while plugged
+in ("Turn my screen off after" can stay at 30 minutes; screen-off is
+harmless). Or run `powercfg /change standby-timeout-ac 0` in a Windows
+terminal.
 
 ## Safety rules (enforced, not just agreed)
 

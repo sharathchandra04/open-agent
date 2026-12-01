@@ -335,16 +335,42 @@ def poll_once(config, offset):
 
 
 # ---------------------------------------------------------------- config + loop
+def _load_dotenv(path=None):
+    """Load KEY=VALUE lines from .env next to telegram_bot.py, if present.
+
+    Same rules as agent.py: no extra dependency, existing environment
+    wins over .env. start_agent.sh writes the Telegram settings here;
+    never commit .env.
+    """
+    if path is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+    except OSError:
+        pass
+
+
 def load_config():
+    _load_dotenv()
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
     user_id = os.environ.get("TELEGRAM_USER_ID", "")
     if not token:
         raise SystemExit("TELEGRAM_BOT_TOKEN is not set. Create a bot with "
-                         "@BotFather on Telegram and copy its token.")
+                         "@BotFather on Telegram and copy its token — or run "
+                         "start_agent.sh, which asks for it and saves it to .env.")
     if not chat_id and not user_id:
-        raise SystemExit("Set TELEGRAM_CHAT_ID (your chat id — message the "
-                         "bot once and read the log line) or TELEGRAM_USER_ID.")
+        raise SystemExit("Set TELEGRAM_CHAT_ID (your chat id — message "
+                         "@userinfobot on Telegram and it replies with your id) "
+                         "or TELEGRAM_USER_ID — or run start_agent.sh.")
     return {"token": token, "chat_id": chat_id, "user_id": user_id,
             "secret": os.environ.get("TELEGRAM_SECRET", "")}
 

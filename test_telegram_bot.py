@@ -376,6 +376,32 @@ def test_load_config_requires_token_and_chat():
                 os.environ[k] = v
 
 
+def test_load_dotenv_reads_env_file_and_env_wins():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, ".env")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("# comment\nTELEGRAM_BOT_TOKEN=file-token\n"
+                    "TELEGRAM_CHAT_ID='42'\nGROQ_API_KEY=file-key\n")
+        keys = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "GROQ_API_KEY")
+        old = {k: os.environ.get(k) for k in keys}
+        try:
+            os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            os.environ["TELEGRAM_CHAT_ID"] = "env-wins"
+            os.environ.pop("GROQ_API_KEY", None)
+            tb._load_dotenv(p)
+            assert os.environ["TELEGRAM_BOT_TOKEN"] == "file-token"
+            assert os.environ["TELEGRAM_CHAT_ID"] == "env-wins"  # env beats .env
+            assert os.environ["GROQ_API_KEY"] == "file-key"
+            cfg = tb.load_config()
+            assert cfg["token"] == "file-token" and cfg["chat_id"] == "env-wins"
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
 # ---------------------------------------------------------------- encrypt.html
 _NODE_HARNESS = r"""
 const fs = require('fs');
