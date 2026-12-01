@@ -191,9 +191,22 @@ tmux attach -t open-agent         # watch it (detach: Ctrl+B then D)
 tmux kill-session -t open-agent   # stop it
 ```
 
-First run asks once for anything missing in `.env` — the free Groq key,
-the Telegram bot token (@BotFather → /newbot), and your chat id
-(@userinfobot) — and saves them to `.env` (git-ignored, chmod 600).
+The start script never asks for secrets — it reads `.env`. First time,
+create it from the template and fill in your values:
+
+```bash
+cp .env.example .env
+nano .env    # GROQ_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+bash start_agent.sh
+```
+
+`.env.example` is the exact format: the free Groq key
+(console.groq.com → API Keys), the bot token (@BotFather → /newbot),
+and your chat id (@userinfobot), plus optional `TELEGRAM_SECRET` and
+`MODEL` lines. If anything is missing or still a template placeholder,
+`start_agent.sh` says exactly what to fix and exits — nothing starts
+half-configured. `.env` is git-ignored; never commit it.
+
 Then the bot polls Telegram forever: each message you send becomes one
 agent task running in the agent's Python PTY terminal, and the reply
 comes back in the same chat. `telegram_bot.py` and `agent.py` both load

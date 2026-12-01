@@ -339,8 +339,8 @@ def _load_dotenv(path=None):
     """Load KEY=VALUE lines from .env next to telegram_bot.py, if present.
 
     Same rules as agent.py: no extra dependency, existing environment
-    wins over .env. start_agent.sh writes the Telegram settings here;
-    never commit .env.
+    wins over .env. start_agent.sh checks this file before starting;
+    .env.example is the template. Never commit .env.
     """
     if path is None:
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")

@@ -5,16 +5,18 @@
 #   bash start_agent.sh               start detached (tmux session)
 #   bash start_agent.sh --foreground  start in this terminal
 #
-# First run: asks once for anything missing in .env — your free Groq
-# key, the Telegram bot token (from @BotFather), and your Telegram
-# chat id (from @userinfobot) — and saves them to .env (git-ignored,
-# chmod 600). Later runs skip straight to starting.
+# This script never asks for secrets. It reads .env in this folder.
+# First time, create .env from the template and fill in your values:
+#   cp .env.example .env
+#   nano .env     # GROQ_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+#   bash start_agent.sh
+# If anything is missing or still a placeholder, the script says
+# exactly what to fix and exits — nothing starts half-configured.
 #
-# Then it hands over to run_forever.sh: the Telegram bot polls forever,
-# each message you send becomes one agent task running in the agent's
-# Python PTY terminal, and the reply comes back in the same chat.
-# If the bot crashes it restarts itself after 5s. Logs go to
-# logs/forever-YYYY-MM-DD.log.
+# Then the Telegram bot polls forever: each message you send becomes
+# one agent task in the agent's Python PTY terminal, and the reply
+# comes back in the same chat. Crashes restart after 5s
+# (run_forever.sh). Logs: logs/forever-YYYY-MM-DD.log
 #
 # Watch:  tmux attach -t open-agent
 # Stop:   tmux kill-session -t open-agent
@@ -41,71 +43,57 @@ if [ ! -x ".venv/bin/python" ]; then
   bash setup_open_agent.sh || exit 1
 fi
 
-# --- .env completion ----------------------------------------------------
-touch .env
-chmod 600 .env
-
+# --- read .env (never ask) ----------------------------------------------
 get_env() { grep -E "^$1=." .env 2>/dev/null | tail -1 | cut -d= -f2-; }
 
-set_env() {  # key value — replace any existing line, then append
-  grep -v "^$1=" .env > .env.tmp || true
-  mv .env.tmp .env
-  printf '%s=%s\n' "$1" "$2" >> .env
-  chmod 600 .env
+have() {  # var — set in environment or .env, and not a template placeholder
+  local v="${!1:-}"
+  [ -z "$v" ] && v="$(get_env "$1")"
+  case "$v" in ""|*xxxx*|987654321) return 1 ;; *) return 0 ;; esac
 }
 
-ask_secret() {  # VAR "prompt" "help line"...
-  local var="$1" prompt="$2"
-  shift 2
-  if [ -n "${!var:-}" ]; then set_env "$var" "${!var}"; return; fi
-  if [ -n "$(get_env "$var")" ]; then return; fi
-  echo ""
-  local line
-  for line in "$@"; do echo "$line"; done
-  printf '%s: ' "$prompt"
-  local value=""
-  read -r -s value || true
-  echo ""
-  if [ -z "$value" ]; then
-    echo "$var is required — re-run this script when you have it."
-    exit 1
-  fi
-  set_env "$var" "$value"
-  echo "Saved $var to .env."
-}
+show_format() {
+  cat <<'EOF'
+Expected .env format (template: .env.example — copy it and fill in):
 
-ask_plain() {  # VAR "prompt" "help line"...
-  local var="$1" prompt="$2"
-  shift 2
-  if [ -n "${!var:-}" ]; then set_env "$var" "${!var}"; return; fi
-  if [ -n "$(get_env "$var")" ]; then return; fi
-  echo ""
-  local line
-  for line in "$@"; do echo "$line"; done
-  printf '%s: ' "$prompt"
-  local value=""
-  read -r value || true
-  if [ -z "$value" ]; then
-    echo "$var is required — re-run this script when you have it."
-    exit 1
-  fi
-  set_env "$var" "$value"
-  echo "Saved $var to .env."
+  GROQ_API_KEY=gsk_...              free key: console.groq.com -> API Keys
+  TELEGRAM_BOT_TOKEN=123456:AAE...  from @BotFather -> /newbot
+  TELEGRAM_CHAT_ID=987654321        from @userinfobot (your numeric id)
+
+Optional lines: TELEGRAM_SECRET=<passphrase>  MODEL=<model override>
+EOF
 }
 
 echo "== open-agent start (Telegram mode) =="
 
-ask_secret GROQ_API_KEY "GROQ_API_KEY (hidden input)" \
-  "Free Groq key (no card needed): https://console.groq.com -> API Keys -> Create API Key"
+if [ ! -f ".env" ]; then
+  echo "No .env found in $REPO_DIR."
+  echo "Create it:  cp .env.example .env   then fill in your values."
+  echo ""
+  show_format
+  exit 1
+fi
 
-ask_secret TELEGRAM_BOT_TOKEN "TELEGRAM_BOT_TOKEN (hidden input)" \
-  "Telegram bot token: in Telegram, talk to @BotFather -> /newbot -> copy the token it gives you."
+missing=()
+have GROQ_API_KEY || missing+=("GROQ_API_KEY")
+have TELEGRAM_BOT_TOKEN || missing+=("TELEGRAM_BOT_TOKEN")
+if ! have TELEGRAM_CHAT_ID && ! have TELEGRAM_USER_ID; then
+  missing+=("TELEGRAM_CHAT_ID")
+fi
 
-ask_plain TELEGRAM_CHAT_ID "TELEGRAM_CHAT_ID" \
-  "Your Telegram chat id: message @userinfobot on Telegram and it replies with your id."
+if [ "${#missing[@]}" -gt 0 ]; then
+  echo ".env is missing (or still has template placeholders for):"
+  for m in "${missing[@]}"; do echo "  - $m"; done
+  echo ""
+  show_format
+  echo ""
+  echo "Fill those in .env and re-run:  bash start_agent.sh"
+  exit 1
+fi
 
-echo ""
-echo "Settings complete. Starting the agent..."
+chmod 600 .env
+echo ".env complete (GROQ_API_KEY, TELEGRAM_BOT_TOKEN, chat allowlist)."
+echo "Starting the agent..."
 echo "Then open Telegram, find your bot, and send it a task —"
 echo "for example:  Say hello with the hello tool."
 echo ""
