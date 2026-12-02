@@ -66,7 +66,37 @@ def _load_dotenv():
 
 _load_dotenv()
 
-import tools as tool_registry  # noqa: E402
+
+def load_tool_registry(tools_dir=None):
+    """Load the tools/ package by explicit path, not by name lookup.
+
+    `import tools` is fragile: `tools` is a generic name another
+    package (or a namespace-package portion) can shadow, and a
+    damaged tools/__init__.py then surfaces as a bare AttributeError
+    deep in run_loop. Loading by path and registering the result as
+    sys.modules["tools"] makes our registry win either way, and a
+    damaged __init__.py fails here with the restore command instead.
+    """
+    import importlib.util
+
+    if tools_dir is None:
+        tools_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools")
+    init = os.path.join(tools_dir, "__init__.py")
+    spec = importlib.util.spec_from_file_location(
+        "tools", init, submodule_search_locations=[tools_dir])
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["tools"] = module
+    spec.loader.exec_module(module)
+    missing = [n for n in ("discover_tools", "hot_load") if not hasattr(module, n)]
+    if missing:
+        raise RuntimeError(
+            f"tools/__init__.py is damaged (missing {', '.join(missing)}). "
+            "The agent may have overwritten it. Restore it with: "
+            "git checkout -- tools/__init__.py")
+    return module
+
+
+tool_registry = load_tool_registry()
 
 RESTART_CODE = 42
 STATE_FILE = "state.json"
@@ -331,6 +361,8 @@ def self_write_cycle(name, code, smoke_args=""):
     Returns (ok, message). `code` is the file content; on failure the
     caller (Grok) gets the test output back and can fix and retry.
     """
+    if not name or name.startswith("_") or not name.replace("_", "").isalnum():
+        return False, f"refused: {name!r} is not a valid tool name"
     from tools.write_file import run as write_file
 
     for attempt in range(1, MAX_TEST_TRIES + 1):

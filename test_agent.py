@@ -364,6 +364,45 @@ def test_retrieval_keeps_relevant_exchange():
     assert not any("cooking pasta" in t for t in tool_texts), tool_texts
 
 
+def test_write_file_refuses_registry_files():
+    # Regression: tools/__init__.py is the registry (discover_tools /
+    # hot_load). The agent overwriting it bricked the laptop agent
+    # with "module 'tools' has no attribute 'discover_tools'".
+    from tools.write_file import run
+    assert "refused" in run("__init__.py", "x")
+    assert "refused" in run("_private.py", "x")
+    assert "refused" in run("notes.txt", "x")
+    ok, msg = agent.self_write_cycle("__init__", "x")
+    assert not ok and "refused" in msg
+
+
+def test_registry_loader_ignores_shadowed_tools():
+    # A foreign `tools` module already in sys.modules (or shadowing
+    # on sys.path) must not break the registry: the loader loads
+    # tools/__init__.py by explicit path and registers it.
+    import types as _types
+    fake = _types.ModuleType("tools")
+    sys.modules["tools"] = fake
+    try:
+        reg = agent.load_tool_registry()
+        assert hasattr(reg, "discover_tools")
+        assert "hello" in reg.discover_tools()
+    finally:
+        agent.load_tool_registry()  # re-register the real package
+
+
+def test_registry_loader_clear_error_on_damaged_init():
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "__init__.py"), "w") as f:
+            f.write("")  # damaged: no discover_tools
+        try:
+            agent.load_tool_registry(tmp)
+            raise AssertionError("expected RuntimeError for damaged __init__")
+        except RuntimeError as exc:
+            assert "git checkout -- tools/__init__.py" in str(exc), exc
+    agent.load_tool_registry()  # restore the real registry
+
+
 def test_demo_runs_offline():
     proc = subprocess.run([sys.executable, "agent.py", "--demo"],
                           cwd=HERE, capture_output=True, text=True, timeout=60)
