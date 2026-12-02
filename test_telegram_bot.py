@@ -84,6 +84,26 @@ def test_allowlist_accepts_configured_chat():
         tb.api_call = old
 
 
+def test_new_command_clears_conversation():
+    # /new forgets the durable conversation and does not run the agent.
+    fake = FakeApi()
+    old = _with_fake_api(fake)
+    conv = os.path.join(HERE, tb.CONVERSATION_FILE)
+    with open(conv, "w") as f:
+        f.write('{"messages": []}')
+    try:
+        seen = []
+        tb.handle_update(_update(1, text="/new"),
+                         CONFIG, runner=lambda p: seen.append(p) or (True, "x"))
+        assert seen == []  # agent not run for /new
+        assert not os.path.exists(conv)
+        assert any("New conversation" in t for t in fake.sent_texts())
+    finally:
+        tb.api_call = old
+        if os.path.exists(conv):
+            os.remove(conv)
+
+
 def test_allowlist_rejects_other_chat():
     fake = FakeApi()
     old = _with_fake_api(fake)

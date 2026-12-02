@@ -288,6 +288,82 @@ def test_oversized_request_trims_and_retries():
         agent.call_model, agent.time.sleep = old_call, old_sleep
 
 
+def test_conversation_persists_across_runs():
+    # Regression (2026-12-02): each Telegram message ran a fresh
+    # agent with no history, so the agent could not remember
+    # anything given previously. Now run_loop loads conversation.json,
+    # appends the new task, and saves the history back.
+    import io
+    import types
+    from contextlib import redirect_stdout
+
+    seen_messages = []
+
+    def fake_call(messages, registry):
+        seen_messages.append([dict(m) for m in messages])
+        return types.SimpleNamespace(content="noted", tool_calls=None)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conv = os.path.join(tmp, "conversation.json")
+        old_env = os.environ.get("CONVERSATION_FILE")
+        os.environ["CONVERSATION_FILE"] = conv
+        old_call = agent.call_model
+        agent.call_model = fake_call
+        try:
+            with redirect_stdout(io.StringIO()):
+                assert agent.run_loop("Remember: my project is animation-auto") == 0
+                assert agent.run_loop("What is my project?") == 0
+            second_call_text = json.dumps(seen_messages[1])
+            assert "animation-auto" in second_call_text, second_call_text
+            assert "noted" in second_call_text  # first assistant reply kept
+            # --new forgets everything.
+            with redirect_stdout(io.StringIO()):
+                assert agent.run_loop("fresh start", new=True) == 0
+            third_call_text = json.dumps(seen_messages[2])
+            assert "animation-auto" not in third_call_text, third_call_text
+        finally:
+            agent.call_model = old_call
+            if old_env is None:
+                os.environ.pop("CONVERSATION_FILE", None)
+            else:
+                os.environ["CONVERSATION_FILE"] = old_env
+
+
+def test_trim_protects_user_facts_and_summarises():
+    msgs = [{"role": "system", "content": "sys"},
+            {"role": "user", "content": "Remember: my project folder is ~/animation-auto"}]
+    for i in range(1, 25):
+        msgs += _exchange(f"c{i}", "y" * 2000)
+    msgs.append({"role": "user", "content": "What is my project folder?"})
+    trimmed = agent.trim_messages(msgs, 1500)
+    text = json.dumps(trimmed)
+    assert "animation-auto" in text, text[:500]
+    assert "Earlier conversation summarised" in text
+    call_ids = {cid for m in trimmed for cid in agent._tool_call_ids(m)}
+    result_ids = {m["tool_call_id"] for m in trimmed if m.get("role") == "tool"}
+    assert call_ids == result_ids
+    # Non-destructive: the stored history is untouched by trimming.
+    assert len(msgs[3]["content"]) == 2000
+
+
+def test_retrieval_keeps_relevant_exchange():
+    msgs = [{"role": "system", "content": "sys"},
+            {"role": "user", "content": "help me"}]
+    msgs += _exchange("c-cook", "cooking pasta recipe tomato basil " * 40)
+    msgs += _exchange("c-anim", "animation-auto rig mesh skeleton bones " * 40)
+    for i in range(3, 15):
+        msgs += _exchange(f"c{i}", "unrelated filler output " * 80)
+    msgs.append({"role": "user", "content": "Back to animation-auto rig mesh, what did we find?"})
+    trimmed = agent.trim_messages(msgs, 1200)
+    tool_texts = [str(m.get("content") or "") for m in trimmed
+                  if m.get("role") == "tool"]
+    # The relevant exchange survives with real tool content; the
+    # cooking exchange drops out of the tool messages (it may be
+    # mentioned in the one-line summary, which is fine).
+    assert any("animation-auto" in t and len(t) > 100 for t in tool_texts), tool_texts
+    assert not any("cooking pasta" in t for t in tool_texts), tool_texts
+
+
 def test_demo_runs_offline():
     proc = subprocess.run([sys.executable, "agent.py", "--demo"],
                           cwd=HERE, capture_output=True, text=True, timeout=60)

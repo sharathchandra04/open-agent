@@ -7,9 +7,12 @@ Usage:
 
 Each non-blank, non-`#` line is one prompt. Prompts run one at a
 time, in file order, each as a fresh agent run:
-  python supervisor.py --task "<prompt>"
+  python supervisor.py --task "<prompt>" --new
 A stale state.json is removed before each prompt, so a prompt
-never resumes a previous task. Output goes to the terminal live
+never resumes a previous task, and --new starts a fresh
+conversation per prompt (batch prompts are independent tasks).
+Pass --continue-conversation to keep one conversation across all
+prompts in the file instead. Output goes to the terminal live
 and to runs/<timestamp>/prompt-NN.log, with a summary.txt at the
 end. Exit code is 0 only if every prompt succeeded.
 """
@@ -35,9 +38,11 @@ def load_prompts(path):
     return prompts
 
 
-def default_runner(prompt, log_path, timeout):
+def default_runner(prompt, log_path, timeout, continue_conversation=False):
     """Run one prompt through the supervisor, tee output to log_path."""
     cmd = [sys.executable, "supervisor.py", "--task", prompt]
+    if not continue_conversation:
+        cmd.append("--new")
     with open(log_path, "w", encoding="utf-8") as log:
         proc = subprocess.Popen(
             cmd, cwd=HERE, stdout=subprocess.PIPE,
@@ -52,13 +57,15 @@ def default_runner(prompt, log_path, timeout):
 
 
 def run_prompts_file(path, timeout=600, stop_on_error=False,
-                     log_dir=None, runner=None):
+                     log_dir=None, runner=None, continue_conversation=False):
     """Run all prompts in `path`, serially. Returns (results, exit_code)."""
     prompts = load_prompts(path)
     if not prompts:
         print(f"run_prompts: no prompts in {path} (blank lines and # lines are skipped)")
         return [], 2
-    runner = runner or default_runner
+    if runner is None:
+        runner = lambda p, l, t: default_runner(  # noqa: E731
+            p, l, t, continue_conversation=continue_conversation)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir = log_dir or os.path.join(HERE, "runs", stamp)
     os.makedirs(run_dir, exist_ok=True)
@@ -102,6 +109,9 @@ def main():
                         help="Stop after the first prompt that fails")
     parser.add_argument("--log-dir", default=None,
                         help="Log directory (default: runs/<timestamp>)")
+    parser.add_argument("--continue-conversation", action="store_true",
+                        help="Keep one conversation across all prompts "
+                             "(default: fresh conversation per prompt)")
     args = parser.parse_args()
     if not os.path.exists(args.file):
         print(f"run_prompts: file not found: {args.file}")
@@ -110,7 +120,8 @@ def main():
         return 2
     _, code = run_prompts_file(args.file, timeout=args.timeout,
                                stop_on_error=args.stop_on_error,
-                               log_dir=args.log_dir)
+                               log_dir=args.log_dir,
+                               continue_conversation=args.continue_conversation)
     return code
 
 

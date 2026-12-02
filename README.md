@@ -19,8 +19,8 @@ and no Groq key is set, or set `MODEL=xai/grok-4` explicitly.
 | `tools/__init__.py` | Discovers one file per tool; `hot_load()` imports a tested tool. |
 | `tools/write_file.py` | Only way the agent writes code. Refuses anything outside `tools/`, and refuses `agent.py` / `supervisor.py`. |
 | `tools/hello.py` | Example tool — the shape every tool follows (`TOOL` schema + `run()`). |
-| `test_agent.py` | 16 tests, no Grok key, no network. |
-| `run_prompts.py` | Runs prompts from a text file, one per line, in serial order, each as a fresh `supervisor.py --task` run. Logs to `runs/<timestamp>/prompt-NN.log` + `summary.txt`. |
+| `test_agent.py` | 19 tests, no Grok key, no network. |
+| `run_prompts.py` | Runs prompts from a text file, one per line, in serial order, each as a fresh `supervisor.py --task --new` run (fresh conversation per prompt; `--continue-conversation` keeps one conversation). Logs to `runs/<timestamp>/prompt-NN.log` + `summary.txt`. |
 | `test_run_prompts.py` | 4 tests for the prompts-file runner, no key, no network. |
 | `prompts.txt` | Example prompts file — one prompt per line. Edit it with your own prompts. |
 | `setup_open_agent.sh` | One-command setup for WSL Ubuntu: clones/updates the repo, makes `.venv`, installs deps, saves your Groq key to git-ignored `.env`, runs tests + offline demo. |
@@ -31,6 +31,48 @@ and no Groq key is set, or set `MODEL=xai/grok-4` explicitly.
 2. `agent.test_new_tool()` checks it in a **fresh process**: `py_compile`, then import in a new `python -c`. Max 3 tries; failures go back to Grok as an observation to fix.
 3. Only on a pass, `hot_load()` imports it into this process and adds it to the registry. Grok can use it on the next turn. **No restart for a new tool.**
 4. For a change to `agent.py` itself: `request_restart()` saves `state.json` (messages + task) and exits 42; the supervisor relaunches and `agent.py` resumes from `state.json`. Always `git commit` before a test run, so a bad self-edit is one `git checkout` away.
+
+## Memory: context across messages
+
+The agent remembers the conversation across runs — Telegram
+messages, CLI tasks, restarts. This is RAG-lite over the
+conversation itself, sized for Groq's free 8,000 tokens/minute
+limit. There is no embedding model, no vector database, and no
+extra model call spent on memory:
+
+1. **Storage keeps everything.** After every turn, the full
+   history is saved to git-ignored `conversation.json` next to
+   `agent.py`. The next run loads it and appends your new message
+   as the next user turn. (`state.json` is separate: it only
+   resumes one task across an exit-42 restart.)
+2. **Retrieval picks what each call sees.** Before a model call,
+   `build_context()` scores older exchanges by keyword overlap
+   with your latest message, plus a recency bonus. The most
+   relevant exchanges and the most recent exchange go in whole
+   (tool results capped at 2,000 chars, older ones at 800).
+   Exchanges that do not fit the 6,000-token call budget
+   (`CONTEXT_TOKEN_BUDGET`) are replaced by one compact summary
+   block — "ran run_shell(...); result: ..." — generated locally,
+   so the model still knows they happened. Trimming is
+   per-call only; the stored history is never destructively cut.
+3. **Your messages are protected.** Every real user message is
+   always kept in the call context, never dropped by trimming.
+   Only in the extreme case where user messages alone exceed the
+   budget are the oldest shortened to a "[user earlier: ...]"
+   line, keeping the gist.
+
+Why not full embedding RAG? The conversation is small (tens to
+hundreds of messages), so keyword scoring retrieves the right
+exchanges without an embedding dependency, an extra API, or
+tokens spent embedding text. If the history ever grows to
+thousands of messages or whole files, the upgrade path is
+embeddings + a local vector store behind the same
+`build_context()` interface.
+
+Start fresh any time: send `/new` on Telegram, or run with
+`--new` (`python agent.py --task "..." --new`). Batch prompts in
+`run_prompts.py` start fresh per prompt by default; pass
+`--continue-conversation` to keep one conversation across the file.
 
 ## Run it on your laptop (WSL Ubuntu) — one command
 

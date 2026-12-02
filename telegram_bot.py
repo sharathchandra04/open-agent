@@ -3,7 +3,9 @@
 Runs on the laptop next to agent.py. The user chats with the bot on
 Telegram; each message becomes a task for the agent (subprocess
 `python agent.py --task <prompt>`), and the agent's final answer
-comes back as the reply.
+comes back as the reply. The agent remembers the conversation
+across messages (conversation.json, written by agent.py); send
+/new to start a fresh conversation.
 
 Free, no public IP needed: the bot only makes OUTBOUND https calls
 to api.telegram.org (long polling via getUpdates), so it works
@@ -39,6 +41,11 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = "state.json"
+# Durable conversation history written by agent.py. It persists
+# across Telegram messages (that is how the agent remembers the
+# previous message) and is only cleared by /new, /reset or /clear.
+CONVERSATION_FILE = "conversation.json"
+NEW_CONVERSATION_COMMANDS = {"/new", "/reset", "/clear"}
 RESTART_CODE = 42
 # 1 fresh run + up to 3 re-runs when the agent exits 42 (it resumes
 # from state.json each time, so the same task continues, not restarts).
@@ -195,12 +202,25 @@ def _tail(text, limit=TAIL_CHARS):
     return text[-limit:] if len(text) > limit else text
 
 
+def clear_conversation(agent_dir=None):
+    """Forget the durable conversation (the /new command)."""
+    agent_dir = agent_dir or HERE
+    for name in (CONVERSATION_FILE, STATE_FILE):
+        try:
+            os.remove(os.path.join(agent_dir, name))
+        except OSError:
+            pass
+
+
 def run_agent(prompt, timeout=AGENT_TIMEOUT, agent_dir=None, _run=None):
     """Run agent.py on one prompt as a subprocess.
 
     Returns (ok, answer). Before the fresh run, any stale state.json
     left by a previous crashed run is removed — otherwise agent.py
-    would resume the OLD task instead of this prompt. On exit 42 the
+    would resume the OLD task instead of this prompt. state.json is
+    restart-resume state for one task only; conversation.json is
+    NOT removed, so agent.py loads the earlier messages and this
+    prompt continues the same conversation. On exit 42 the
     agent saved state.json and wants a restart, so it is re-run
     (up to MAX_AGENT_RUNS total) and resumes from that state.
     `_run` is a test seam (defaults to subprocess.run).
@@ -298,6 +318,15 @@ def handle_update(update, config, runner=None):
             send_message(config["token"], chat_id,
                          "Could not decrypt that message (wrong secret or bad format).")
             return
+
+    if prompt.strip().lower() in NEW_CONVERSATION_COMMANDS:
+        clear_conversation()
+        reply = ("New conversation started. I have forgotten the "
+                 "earlier messages in this chat.")
+        if encrypted and secret:
+            reply = encrypt_text(reply, secret)
+        send_message(config["token"], chat_id, reply)
+        return
 
     send_chat_action(config["token"], chat_id, "typing")
     stop_typing = threading.Event()

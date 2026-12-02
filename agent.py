@@ -70,6 +70,19 @@ import tools as tool_registry  # noqa: E402
 
 RESTART_CODE = 42
 STATE_FILE = "state.json"
+# Conversation memory across runs (Telegram messages, CLI tasks).
+# state.json above is only for exit-42 restart resume within one
+# task; conversation.json is the durable chat history that makes
+# the next message remember the previous ones. It is git-ignored.
+# Override the path with env CONVERSATION_FILE (tests use a temp file).
+SYSTEM_PROMPT = (
+    "You are a small coding agent. Use the tools you have. "
+    "If you need a capability you lack, write it as a new tool "
+    "in tools/, test it, then use it. Never edit agent.py or "
+    "supervisor.py. For run_shell, the argument is named "
+    "'command' (alias 'cmd'): call it as "
+    "run_shell(command=\"ls -R\")."
+)
 # Free default: Groq gpt-oss-120b, 30 req/min, 1,000 req/day,
 # 8,000 tokens/min, 200,000 tokens/day on the free tier.
 GROQ_MODEL = "groq/openai/gpt-oss-120b"
@@ -189,6 +202,110 @@ def request_restart(reason, messages, task, restart_demo=False):
     sys.exit(RESTART_CODE)
 
 
+# ---------------------------------------------------------------- conversation memory
+def _conversation_path():
+    return os.environ.get("CONVERSATION_FILE") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "conversation.json")
+
+
+def _serialize_tool_call(call):
+    if isinstance(call, dict):
+        fn = call.get("function") or {}
+        if not isinstance(fn, dict):
+            fn = {"name": getattr(fn, "name", ""), "arguments": getattr(fn, "arguments", "{}")}
+        return {"id": call.get("id") or "call",
+                "type": "function",
+                "function": {"name": fn.get("name", ""),
+                             "arguments": fn.get("arguments") or "{}"}}
+    fn = getattr(call, "function", None)
+    return {"id": getattr(call, "id", None) or "call",
+            "type": "function",
+            "function": {"name": getattr(fn, "name", ""),
+                         "arguments": getattr(fn, "arguments", None) or "{}"}}
+
+
+def _serialize_message(message):
+    """Plain-dict copy of a message, safe to json-dump and to send."""
+    out = {"role": message.get("role", "user"),
+           "content": message.get("content") or ""}
+    tool_calls = message.get("tool_calls")
+    if tool_calls:
+        out["tool_calls"] = [_serialize_tool_call(c) for c in tool_calls]
+    if message.get("tool_call_id"):
+        out["tool_call_id"] = message["tool_call_id"]
+    return out
+
+
+def _sanitise_messages(messages):
+    """Make a loaded history API-valid.
+
+    Drops tool results whose call is missing, and strips tool_calls
+    from assistant messages whose results are missing (keeping the
+    text), so Groq never sees a broken tool-call pair.
+    """
+    messages = [_serialize_message(m) for m in messages
+                if isinstance(m, dict) and m.get("role") in ("system", "user", "assistant", "tool")]
+    call_ids = {cid for m in messages for cid in _tool_call_ids(m)}
+    result_ids = {m["tool_call_id"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id")}
+    clean = []
+    for m in messages:
+        if m.get("role") == "tool" and m.get("tool_call_id") not in call_ids:
+            continue
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            kept = [c for c in m["tool_calls"] if c["id"] in result_ids]
+            if kept:
+                m = dict(m, tool_calls=kept)
+            else:
+                m = {"role": "assistant", "content": m.get("content") or "[earlier tool call omitted]"}
+        clean.append(m)
+    return clean
+
+
+def load_conversation():
+    """Load the durable conversation history, or [] if there is none."""
+    path = _conversation_path()
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return []
+    messages = data.get("messages") if isinstance(data, dict) else data
+    if not isinstance(messages, list):
+        return []
+    messages = _sanitise_messages(messages)
+    # Always run with the current system prompt, even if the file
+    # was written by an older version of agent.py.
+    messages = [m for m in messages if m.get("role") != "system"]
+    return [{"role": "system", "content": SYSTEM_PROMPT}] + messages
+
+
+def save_conversation(messages):
+    """Save history for the next run. Best-effort, never crashes the agent."""
+    try:
+        stored = _sanitise_messages(messages)
+        # Storage cap: keep far more than one call can use, but do
+        # not let the file grow forever. Compress only past ~30k tokens.
+        if estimate_tokens(stored) > 30000:
+            stored = trim_messages(stored, 20000)
+        path = _conversation_path()
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"messages": stored}, f)
+        os.replace(tmp, path)
+    except Exception as exc:  # noqa: BLE001 - memory must not kill the task
+        print(f"agent: could not save conversation: {exc}")
+
+
+def clear_conversation():
+    """Forget the durable conversation (the /new command)."""
+    try:
+        os.remove(_conversation_path())
+    except OSError:
+        pass
+
+
 # ---------------------------------------------------------------- self-write test
 def test_new_tool(name, smoke="run()"):
     """Test a newly written tool in a FRESH process. Returns (ok, output).
@@ -277,54 +394,204 @@ def _last_exchange_index(messages):
     return last
 
 
-def trim_messages(messages, budget, registry=None):
-    """Shrink history to the token budget, keeping it API-valid.
+_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "have", "what",
+    "when", "where", "which", "will", "would", "can", "could", "please",
+    "you", "your", "are", "was", "were", "been", "into", "about", "there",
+}
 
-    Protected: the system message and the first user message (the
-    task). The most recent exchange stays whole — its tool results
-    are what the model acts on next. Older tool results shrink to a
-    placeholder first; if that is not enough, whole older exchanges
-    (an assistant tool-call message plus its tool results) drop out.
-    An assistant tool-call message is never kept without its results,
-    and a tool result is never kept without its call.
+# User-role messages the agent itself injects (corrections after a
+# failed model/tool call). These are not user facts, so trimming may
+# summarise them; real user messages are always protected.
+_EPHEMERAL_USER_PREFIXES = (
+    "The last model call failed",
+    "New tool ",
+)
+
+
+def _is_user_fact(message):
+    if message.get("role") != "user":
+        return False
+    content = str(message.get("content") or "")
+    return not content.startswith(_EPHEMERAL_USER_PREFIXES)
+
+
+def _tokens(text):
+    return {t for t in re.findall(r"[a-z0-9_./-]+", str(text).lower())
+            if len(t) > 2 and t not in _STOPWORDS}
+
+
+def _split_units(messages):
+    """Group messages into atomic units that must stay together.
+
+    Returns (system_messages, units). A unit is a list of messages:
+    one user message, one plain assistant reply, or an assistant
+    tool-call message plus its tool results. Units are the atoms
+    retrieval keeps or summarises — a tool pair is never split.
     """
+    systems, units, i = [], [], 0
+    while i < len(messages) and messages[i].get("role") == "system":
+        systems.append(messages[i])
+        i += 1
+    while i < len(messages):
+        m = messages[i]
+        if m.get("role") == "assistant" and _tool_call_ids(m):
+            unit = [m]
+            ids = set(_tool_call_ids(m))
+            i += 1
+            while i < len(messages) and messages[i].get("role") == "tool" \
+                    and messages[i].get("tool_call_id") in ids:
+                unit.append(messages[i])
+                i += 1
+            units.append(unit)
+        else:
+            units.append([m])
+            i += 1
+    return systems, units
+
+
+def _unit_text(unit):
+    parts = []
+    for m in unit:
+        parts.append(str(m.get("content") or ""))
+        for call in m.get("tool_calls") or []:
+            if isinstance(call, dict):
+                fn = call.get("function") or {}
+                parts.append(f"{fn.get('name', '')} {fn.get('arguments', '')}")
+    return " ".join(parts)
+
+
+def _summarise_unit(unit):
+    """One compact line standing in for a dropped unit (no model call)."""
+    lines = []
+    for m in unit:
+        role = m.get("role")
+        content = " ".join(str(m.get("content") or "").split())
+        if role == "assistant" and m.get("tool_calls"):
+            for call in m["tool_calls"]:
+                fn = call.get("function") or {} if isinstance(call, dict) else {}
+                args = " ".join(str(fn.get("arguments") or "").split())[:60]
+                lines.append(f"ran {fn.get('name', 'tool')}({args})")
+            if content:
+                lines.append(f"assistant: {content[:80]}")
+        elif role == "tool":
+            lines.append(f"result: {content[:80]}")
+        elif role == "user":
+            lines.append(f"user said: {content[:120]}")
+        elif content:
+            lines.append(f"{role}: {content[:80]}")
+    return "; ".join(lines)[:200]
+
+
+def trim_messages(messages, budget, registry=None, query=None):
+    """Build the per-call context view: retrieval + summary, not deletion.
+
+    This is RAG-lite over the conversation itself, sized for Groq's
+    8,000 tokens/minute free limit — no embeddings, no vector store,
+    no extra model call. The stored history keeps everything (see
+    save_conversation); this function only decides what THIS call
+    sees:
+
+    1. Tool results shrink first (head kept as a hint, not erased).
+    2. If still over budget, older units are scored by keyword
+       overlap with the latest user message plus a recency bonus.
+       The least relevant units drop out of this call's view and
+       are replaced by one compact summary block, so the model
+       still knows they happened.
+    3. Protected, never dropped: the system prompt, every real
+       user message, and the most recent tool exchange whole.
+       Only if user messages alone exceed the budget are the
+       oldest ones shortened to a "user said: ..." summary line.
+
+    Tool-call/result pairs are atomic throughout, so the result is
+    always API-valid. The input list is not mutated.
+    """
+    messages = [_serialize_message(m) for m in messages]
     if estimate_tokens(messages, registry) <= budget:
         return messages
-    messages = [dict(m) for m in messages]
-    last_exchange = _last_exchange_index(messages)
-    # Phase 1: shrink older tool results to a placeholder.
-    for i, m in enumerate(messages):
-        if estimate_tokens(messages, registry) <= budget:
-            return messages
-        if (m.get("role") == "tool" and i < last_exchange
-                and len(str(m.get("content", ""))) > 200):
-            m["content"] = "[earlier tool result omitted to save context]"
-    # Phase 1b: still over — shrink even the latest exchange's results.
-    for i, m in enumerate(messages):
-        if estimate_tokens(messages, registry) <= budget:
-            return messages
-        if m.get("role") == "tool" and i > last_exchange:
-            m["content"] = truncate_tool_result(m.get("content", ""), 800)
-    # Phase 2: drop oldest units after the protected prefix.
-    protected = 0
-    for i, m in enumerate(messages):
-        if m.get("role") == "system":
-            protected = i + 1
-        elif m.get("role") == "user":
-            protected = i + 1
+    if query is None:
+        query = ""
+        for m in reversed(messages):
+            if _is_user_fact(m):
+                query = str(m.get("content") or "")
+                break
+    query_tokens = _tokens(query)
+    systems, units = _split_units(messages)
+    last_exchange_unit = -1
+    for idx, unit in enumerate(units):
+        if unit and unit[0].get("role") == "assistant" and _tool_call_ids(unit[0]):
+            last_exchange_unit = idx
+
+    def flatten(kept_units, summary_lines):
+        out = list(systems)
+        if summary_lines:
+            block = "[Earlier conversation summarised to save context:\n"
+            block += "\n".join(f"- {ln}" for ln in summary_lines) + "]"
+            out.append({"role": "system", "content": block[:1200]})
+        for unit in kept_units:
+            out.extend(unit)
+        return out
+
+    kept = [list(u) for u in units]
+    # Phase 1: shrink older tool results to 800 chars (head+tail).
+    # Relevant exchanges keep real content this way; the retrieval
+    # phase below decides which units drop to a summary line.
+    for idx, unit in enumerate(kept):
+        if idx == last_exchange_unit:
+            continue
+        for m in unit:
+            if m.get("role") == "tool" and len(str(m.get("content") or "")) > 800:
+                m["content"] = truncate_tool_result(m.get("content", ""), 800)
+        if estimate_tokens(flatten(kept, []), registry) <= budget:
+            return flatten(kept, [])
+    # Phase 1b: shrink even the latest exchange's tool results.
+    for unit in kept:
+        for m in unit:
+            if m.get("role") == "tool":
+                m["content"] = truncate_tool_result(m.get("content", ""), 800)
+    if estimate_tokens(flatten(kept, []), registry) <= budget:
+        return flatten(kept, [])
+    # Phase 2: retrieval — drop least-relevant units into a summary.
+    summary_lines = []
+    total = max(len(kept), 1)
+    while estimate_tokens(flatten(kept, summary_lines), registry) > budget:
+        droppable = []
+        for idx, unit in enumerate(kept):
+            if idx == last_exchange_unit:
+                continue
+            if len(unit) == 1 and _is_user_fact(unit[0]):
+                continue
+            overlap = len(_tokens(_unit_text(unit)) & query_tokens)
+            recency = idx / total
+            droppable.append((overlap * 10 + recency, idx))
+        if not droppable:
             break
-    while estimate_tokens(messages, registry) > budget:
-        last_exchange = _last_exchange_index(messages)
-        if protected >= len(messages) or protected == last_exchange:
+        droppable.sort()
+        _, drop_idx = droppable[0]
+        summary_lines.append(_summarise_unit(kept[drop_idx]))
+        del kept[drop_idx]
+        if drop_idx < last_exchange_unit:
+            last_exchange_unit -= 1
+    # Phase 3 (last resort): user messages alone exceed the budget.
+    # Shorten the oldest ones to a summary line instead of dropping
+    # the fact entirely.
+    while estimate_tokens(flatten(kept, summary_lines), registry) > budget:
+        shortened = False
+        for unit in kept:
+            if len(unit) == 1 and _is_user_fact(unit[0]) \
+                    and len(str(unit[0].get("content") or "")) > 140:
+                unit[0] = {"role": "user",
+                           "content": f"[user earlier: {str(unit[0]['content'])[:120]}]"}
+                shortened = True
+                break
+        if not shortened:
             break
-        m = messages[protected]
-        ids = set(_tool_call_ids(m)) if m.get("role") == "assistant" else set()
-        del messages[protected]
-        if ids:
-            messages = [x for x in messages
-                        if not (x.get("role") == "tool"
-                                and x.get("tool_call_id") in ids)]
-    return messages
+    return flatten(kept, summary_lines)
+
+
+def build_context(messages, budget, registry=None):
+    """The messages for one model call, retrieved for the latest task."""
+    return trim_messages(messages, budget, registry)
 
 
 def classify_rate_limit(exc):
@@ -437,7 +704,17 @@ def make_run_shell(terminal):
 
 
 # ---------------------------------------------------------------- event loop
-def run_loop(task, demo=False):
+def run_loop(task, demo=False, new=False):
+    """Run one task as the next turn of the durable conversation.
+
+    Context across messages: unless `new` (or --demo), the history
+    in conversation.json is loaded and this task is appended as the
+    next user message, so the model sees earlier messages. Each
+    model call then gets a retrieved view of that history
+    (build_context), and the full history is saved back after every
+    turn. state.json restart-resume still takes precedence within
+    a single task.
+    """
     state = load_state()
     if state:
         messages, task = state["messages"], state["task"]
@@ -446,16 +723,28 @@ def run_loop(task, demo=False):
         if state.get("restart_demo"):
             print("agent: restart demo complete — state survived the restart.")
             return 0
-    else:
-        messages = [{"role": "system",
-                     "content": "You are a small coding agent. Use the tools "
-                                "you have. If you need a capability you lack, "
-                                "write it as a new tool in tools/, test it, "
-                                "then use it. Never edit agent.py or supervisor.py. "
-                                "For run_shell, the argument is named 'command' "
-                                "(alias 'cmd'): call it as "
-                                "run_shell(command=\"ls -R\")."},
+    elif demo:
+        # The offline demo never reads or writes the conversation.
+        messages = [{"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": task}]
+    elif new:
+        clear_conversation()
+        messages = [{"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": task}]
+    else:
+        history = load_conversation()
+        if history:
+            messages = history
+            # A crashed run may have saved this exact task with no
+            # reply yet; do not duplicate it on the retry.
+            last = messages[-1] if messages else {}
+            if not (last.get("role") == "user" and last.get("content") == task):
+                messages.append({"role": "user", "content": task})
+            print(f"agent: continuing conversation "
+                  f"({len(messages)} messages in history)")
+        else:
+            messages = [{"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": task}]
 
     registry = tool_registry.discover_tools()
     terminal = Terminal()
@@ -483,11 +772,15 @@ def run_loop(task, demo=False):
     throttled_retries = 0
     attempts = 0
     turn = 0
+    # Per-call context budget. An oversized retry lowers this for
+    # the next call's retrieved view only — the stored history in
+    # `messages` is never destructively trimmed.
+    call_budget = CONTEXT_TOKEN_BUDGET
     while turn < MAX_TURNS and attempts < MAX_TURNS + 12:
         attempts += 1
         try:
-            messages = trim_messages(messages, CONTEXT_TOKEN_BUDGET, registry)
-            msg = call_model(messages, registry)
+            call_messages = build_context(messages, call_budget, registry)
+            msg = call_model(call_messages, registry)
         except Exception as exc:  # noqa: BLE001 - model error, not a crash
             kind = classify_rate_limit(exc)
             if kind[0] == "oversized":
@@ -498,19 +791,22 @@ def run_loop(task, demo=False):
                 oversized_retries += 1
                 if oversized_retries > 3:
                     print("agent: giving up after 3 oversized requests")
+                    if not demo:
+                        save_conversation(messages)
                     terminal.close()
                     return 1
-                budget = max(1500, CONTEXT_TOKEN_BUDGET // (2 ** oversized_retries))
+                call_budget = max(1500, CONTEXT_TOKEN_BUDGET // (2 ** oversized_retries))
                 print(f"agent: request too large for the model limit "
                       f"(requested {kind[1]} > limit {kind[2]} tokens); "
-                      f"trimming history to ~{budget} tokens and retrying")
-                messages = trim_messages(messages, budget, registry)
+                      f"trimming history to ~{call_budget} tokens and retrying")
                 continue
             if kind[0] == "throttled":
                 # The minute's allowance is used up; waiting helps.
                 throttled_retries += 1
                 if throttled_retries > 4:
                     print("agent: giving up after repeated rate limits")
+                    if not demo:
+                        save_conversation(messages)
                     terminal.close()
                     return 1
                 print(f"agent: rate limited; waiting {kind[1]:.0f}s and retrying")
@@ -525,6 +821,8 @@ def run_loop(task, demo=False):
             print(f"agent: model call failed: {exc}")
             if model_errors >= 3:
                 print("agent: giving up after 3 failed model calls")
+                if not demo:
+                    save_conversation(messages)
                 terminal.close()
                 return 1
             messages.append({"role": "user",
@@ -538,6 +836,8 @@ def run_loop(task, demo=False):
                          "tool_calls": getattr(msg, "tool_calls", None)})
         if not getattr(msg, "tool_calls", None):
             print(msg.content)
+            if not demo:
+                save_conversation(messages)
             break
         for call in msg.tool_calls:
             name = call.function.name
@@ -567,6 +867,10 @@ def run_loop(task, demo=False):
                         messages.append({"role": "user",
                                          "content": f"New tool {new_name} FAILED "
                                                     f"testing, fix it (max 3 tries): {truncate_tool_result(out, 800)}"})
+        # Save after every completed turn, so a crash or a killed
+        # process still leaves the conversation for the next message.
+        if not demo:
+            save_conversation(messages)
     terminal.close()
     return 0
 
@@ -578,6 +882,9 @@ def main():
                         help="Run the self-write/test/hot-load cycle offline, no Grok call.")
     parser.add_argument("--restart-demo", action="store_true",
                         help="Save state and exit 42, to test the supervisor.")
+    parser.add_argument("--new", action="store_true",
+                        help="Start a new conversation: forget earlier "
+                             "messages in conversation.json.")
     args = parser.parse_args()
     # One-shot: only on the first run. After the supervisor relaunches us,
     # state.json exists, so we go to run_loop() and resume instead of
@@ -585,7 +892,7 @@ def main():
     if args.restart_demo and not os.path.exists(STATE_FILE):
         request_restart("demo restart", [{"role": "user", "content": args.task}],
                         args.task, restart_demo=True)
-    return run_loop(args.task, demo=args.demo)
+    return run_loop(args.task, demo=args.demo, new=args.new)
 
 
 if __name__ == "__main__":
