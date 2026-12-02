@@ -35,6 +35,7 @@ import re
 import select
 import subprocess
 import sys
+import time
 
 import pty
 
@@ -76,6 +77,16 @@ GROK_MODEL = "xai/grok-4"
 MODEL = GROQ_MODEL
 MAX_TURNS = 10
 MAX_TEST_TRIES = 3
+# Groq's free tier allows 8,000 tokens/minute, and a single request
+# larger than that can never succeed — waiting only re-sends it.
+# Tool output used to pile into the history unbounded (a recursive
+# ls over .venv is tens of thousands of characters), so a "hi" task
+# grew past 15,000 tokens and died on rate_limit_exceeded. Cap each
+# tool result, and trim the history to a token budget before every
+# model call. Override with env CONTEXT_TOKEN_BUDGET when the
+# model's per-minute limit is higher.
+MAX_TOOL_RESULT_CHARS = 2000
+CONTEXT_TOKEN_BUDGET = int(os.environ.get("CONTEXT_TOKEN_BUDGET", "6000"))
 
 
 # ---------------------------------------------------------------- PTY shell
@@ -217,6 +228,128 @@ def self_write_cycle(name, code, smoke_args=""):
     return False, "unreachable"
 
 
+# ---------------------------------------------------------------- context budget
+def truncate_tool_result(text, limit=MAX_TOOL_RESULT_CHARS):
+    """Cap one tool result so a huge output cannot flood the history.
+
+    Keeps the head and the tail (errors and summaries usually sit at
+    the end) with a marker saying how much was dropped.
+    """
+    text = str(text)
+    if len(text) <= limit:
+        return text
+    head = limit * 3 // 5
+    tail = limit - head
+    dropped = len(text) - head - tail
+    return (text[:head]
+            + f"\n[... {dropped} chars truncated to save context ...]\n"
+            + text[-tail:])
+
+
+def estimate_tokens(messages, registry=None):
+    """Rough input-token estimate: ~4 chars per token.
+
+    Counts the messages plus the tool schemas sent with every call.
+    Deliberately approximate — the budget keeps headroom for it.
+    """
+    total = len(json.dumps(messages, default=str))
+    if registry:
+        total += len(json.dumps([s for s, _ in registry.values()], default=str))
+    return total // 4
+
+
+def _tool_call_ids(message):
+    """Tool-call ids on an assistant message (dict or litellm object)."""
+    ids = []
+    for call in message.get("tool_calls") or []:
+        cid = call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
+        if cid:
+            ids.append(cid)
+    return ids
+
+
+def _last_exchange_index(messages):
+    """Index of the most recent assistant tool-call message, or -1."""
+    last = -1
+    for i, m in enumerate(messages):
+        if m.get("role") == "assistant" and _tool_call_ids(m):
+            last = i
+    return last
+
+
+def trim_messages(messages, budget, registry=None):
+    """Shrink history to the token budget, keeping it API-valid.
+
+    Protected: the system message and the first user message (the
+    task). The most recent exchange stays whole — its tool results
+    are what the model acts on next. Older tool results shrink to a
+    placeholder first; if that is not enough, whole older exchanges
+    (an assistant tool-call message plus its tool results) drop out.
+    An assistant tool-call message is never kept without its results,
+    and a tool result is never kept without its call.
+    """
+    if estimate_tokens(messages, registry) <= budget:
+        return messages
+    messages = [dict(m) for m in messages]
+    last_exchange = _last_exchange_index(messages)
+    # Phase 1: shrink older tool results to a placeholder.
+    for i, m in enumerate(messages):
+        if estimate_tokens(messages, registry) <= budget:
+            return messages
+        if (m.get("role") == "tool" and i < last_exchange
+                and len(str(m.get("content", ""))) > 200):
+            m["content"] = "[earlier tool result omitted to save context]"
+    # Phase 1b: still over — shrink even the latest exchange's results.
+    for i, m in enumerate(messages):
+        if estimate_tokens(messages, registry) <= budget:
+            return messages
+        if m.get("role") == "tool" and i > last_exchange:
+            m["content"] = truncate_tool_result(m.get("content", ""), 800)
+    # Phase 2: drop oldest units after the protected prefix.
+    protected = 0
+    for i, m in enumerate(messages):
+        if m.get("role") == "system":
+            protected = i + 1
+        elif m.get("role") == "user":
+            protected = i + 1
+            break
+    while estimate_tokens(messages, registry) > budget:
+        last_exchange = _last_exchange_index(messages)
+        if protected >= len(messages) or protected == last_exchange:
+            break
+        m = messages[protected]
+        ids = set(_tool_call_ids(m)) if m.get("role") == "assistant" else set()
+        del messages[protected]
+        if ids:
+            messages = [x for x in messages
+                        if not (x.get("role") == "tool"
+                                and x.get("tool_call_id") in ids)]
+    return messages
+
+
+def classify_rate_limit(exc):
+    """Classify a model-call failure.
+
+    Returns ("oversized", requested, limit) when the single request
+    exceeds the per-minute token limit (waiting cannot help — the
+    history must shrink), ("throttled", wait_seconds) when the
+    minute's allowance is used up (waiting helps), or (None,) for
+    anything else.
+    """
+    text = str(exc)
+    low = text.lower()
+    if "rate_limit" not in low and "rate limit" not in low and "429" not in low:
+        return (None,)
+    m = re.search(r"Limit (\d+), Requested (\d+)", text)
+    if m:
+        limit, requested = int(m.group(1)), int(m.group(2))
+        if requested > limit:
+            return ("oversized", requested, limit)
+    m = re.search(r"try again in ([0-9.]+)s", low)
+    wait = float(m.group(1)) if m else 20.0
+    return ("throttled", min(wait + 1.0, 65.0))
+
+
 # ---------------------------------------------------------------- model
 def resolve_model():
     """Pick the model + key. Groq free first, Grok as fallback.
@@ -346,10 +479,43 @@ def run_loop(task, demo=False):
         return 0 if ok else 1
 
     model_errors = 0
-    for turn in range(MAX_TURNS):
+    oversized_retries = 0
+    throttled_retries = 0
+    attempts = 0
+    turn = 0
+    while turn < MAX_TURNS and attempts < MAX_TURNS + 12:
+        attempts += 1
         try:
+            messages = trim_messages(messages, CONTEXT_TOKEN_BUDGET, registry)
             msg = call_model(messages, registry)
         except Exception as exc:  # noqa: BLE001 - model error, not a crash
+            kind = classify_rate_limit(exc)
+            if kind[0] == "oversized":
+                # One request bigger than the per-minute limit can
+                # never succeed; waiting only re-sends it (and the
+                # old correction message made it bigger still).
+                # Shrink the history harder and retry, adding nothing.
+                oversized_retries += 1
+                if oversized_retries > 3:
+                    print("agent: giving up after 3 oversized requests")
+                    terminal.close()
+                    return 1
+                budget = max(1500, CONTEXT_TOKEN_BUDGET // (2 ** oversized_retries))
+                print(f"agent: request too large for the model limit "
+                      f"(requested {kind[1]} > limit {kind[2]} tokens); "
+                      f"trimming history to ~{budget} tokens and retrying")
+                messages = trim_messages(messages, budget, registry)
+                continue
+            if kind[0] == "throttled":
+                # The minute's allowance is used up; waiting helps.
+                throttled_retries += 1
+                if throttled_retries > 4:
+                    print("agent: giving up after repeated rate limits")
+                    terminal.close()
+                    return 1
+                print(f"agent: rate limited; waiting {kind[1]:.0f}s and retrying")
+                time.sleep(kind[1])
+                continue
             # A BadRequestError here used to crash the agent with a
             # traceback (e.g. Groq rejecting a tool call whose argument
             # name did not match the schema), and the supervisor then
@@ -362,11 +528,12 @@ def run_loop(task, demo=False):
                 terminal.close()
                 return 1
             messages.append({"role": "user",
-                             "content": f"The last model call failed with: {exc}. "
+                             "content": f"The last model call failed with: {str(exc)[:300]}. "
                                         "Try again, using exactly the argument names "
                                         "in the tool schemas. For run_shell, use "
                                         "'command' (or its alias 'cmd')."})
             continue
+        turn += 1
         messages.append({"role": "assistant", "content": msg.content or "",
                          "tool_calls": getattr(msg, "tool_calls", None)})
         if not getattr(msg, "tool_calls", None):
@@ -382,9 +549,9 @@ def run_loop(task, demo=False):
                     result = str(registry[name][1](**args))
                 except Exception as exc:  # noqa: BLE001 - feed back to Grok
                     result = f"tool error: {exc}"
-            print(f"tool {name}({args}) -> {result}")
+            print(f"tool {name}({args}) -> {truncate_tool_result(result, 500)}")
             messages.append({"role": "tool", "tool_call_id": call.id,
-                             "content": result})
+                             "content": truncate_tool_result(result)})
             # A new tool written this turn gets tested + hot-loaded now.
             if name == "write_file":
                 new_name = os.path.splitext(args.get("path", ""))[0]
@@ -395,11 +562,11 @@ def run_loop(task, demo=False):
                         registry[schema["name"]] = (schema, fn)
                         messages.append({"role": "user",
                                          "content": f"New tool {new_name} passed "
-                                                    f"testing and is loaded: {out}"})
+                                                    f"testing and is loaded: {truncate_tool_result(out, 800)}"})
                     else:
                         messages.append({"role": "user",
                                          "content": f"New tool {new_name} FAILED "
-                                                    f"testing, fix it (max 3 tries): {out}"})
+                                                    f"testing, fix it (max 3 tries): {truncate_tool_result(out, 800)}"})
     terminal.close()
     return 0
 

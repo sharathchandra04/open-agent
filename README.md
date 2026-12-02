@@ -19,7 +19,7 @@ and no Groq key is set, or set `MODEL=xai/grok-4` explicitly.
 | `tools/__init__.py` | Discovers one file per tool; `hot_load()` imports a tested tool. |
 | `tools/write_file.py` | Only way the agent writes code. Refuses anything outside `tools/`, and refuses `agent.py` / `supervisor.py`. |
 | `tools/hello.py` | Example tool — the shape every tool follows (`TOOL` schema + `run()`). |
-| `test_agent.py` | 12 tests, no Grok key, no network. |
+| `test_agent.py` | 16 tests, no Grok key, no network. |
 | `run_prompts.py` | Runs prompts from a text file, one per line, in serial order, each as a fresh `supervisor.py --task` run. Logs to `runs/<timestamp>/prompt-NN.log` + `summary.txt`. |
 | `test_run_prompts.py` | 4 tests for the prompts-file runner, no key, no network. |
 | `prompts.txt` | Example prompts file — one prompt per line. Edit it with your own prompts. |
@@ -83,6 +83,14 @@ To use Grok instead: `export XAI_API_KEY="..."` (and no Groq key),
 or `MODEL=xai/grok-4 python supervisor.py --task "..."`.
 To pick another free Groq model: `MODEL=groq/openai/gpt-oss-20b ...`
 
+Groq's free tier allows 8,000 tokens/minute, and a single request
+larger than that can never succeed. The agent therefore caps each
+tool result at 2,000 characters and trims its history to a token
+budget (default 6,000, override with `CONTEXT_TOKEN_BUDGET`) before
+every model call. If a request still comes back too large, it trims
+harder and retries; if the minute's allowance is used up, it waits
+and retries.
+
 Try the loop with no key and no Grok call:
 
 ```bash
@@ -102,7 +110,7 @@ python supervisor.py --restart-demo  # relaunches, resumes, then finishes
 Tests:
 
 ```bash
-python test_agent.py   # 12/12, no key, no network
+python test_agent.py   # 16/16, no key, no network
 python test_run_prompts.py   # 4/4, no key, no network
 python test_telegram_bot.py   # Telegram bot tests, no network (API is faked)
 ```

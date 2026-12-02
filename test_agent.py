@@ -202,6 +202,92 @@ def test_model_selection_prefers_groq_free():
                 os.environ[k] = v
 
 
+def test_tool_result_truncation():
+    assert agent.truncate_tool_result("short") == "short"
+    big = "a" * 5000 + "TAIL"
+    out = agent.truncate_tool_result(big)
+    assert len(out) <= agent.MAX_TOOL_RESULT_CHARS + 60, len(out)
+    assert "chars truncated" in out and out.endswith("TAIL")
+
+
+def _exchange(cid, result):
+    return [{"role": "assistant", "content": "",
+             "tool_calls": [{"id": cid, "type": "function",
+                             "function": {"name": "run_shell",
+                                          "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": cid, "content": result}]
+
+
+def test_trim_messages_keeps_pairs_and_budget():
+    msgs = [{"role": "system", "content": "sys"},
+            {"role": "user", "content": "the task"}]
+    msgs += _exchange("c1", "x" * 20000)
+    msgs += _exchange("c2", "y" * 20000)
+    msgs += _exchange("c3", "small result")
+    assert agent.estimate_tokens(msgs) > 6000
+    trimmed = agent.trim_messages(msgs, 6000)
+    assert agent.estimate_tokens(trimmed) <= 6000
+    assert trimmed[0]["content"] == "sys"
+    assert any(m.get("content") == "the task" for m in trimmed)
+    # API validity: every tool call has its result and vice versa.
+    call_ids = {cid for m in trimmed for cid in agent._tool_call_ids(m)}
+    result_ids = {m["tool_call_id"] for m in trimmed if m.get("role") == "tool"}
+    assert call_ids == result_ids, (call_ids, result_ids)
+    # The most recent exchange survives whole.
+    assert any(m.get("content") == "small result" for m in trimmed)
+
+
+def test_rate_limit_classification():
+    oversized = RuntimeError(
+        'RateLimitError: GroqException - {"error":{"message":"Request too '
+        'large for model `openai/gpt-oss-120b` in organization `org_x` '
+        'service tier `on_demand` on tokens per minute (TPM): Limit 8000, '
+        'Requested 15766, please reduce your message size and try again.",'
+        '"type":"tokens","code":"rate_limit_exceeded"}}')
+    assert agent.classify_rate_limit(oversized) == ("oversized", 15766, 8000)
+    throttled = RuntimeError("429 rate_limit_exceeded: try again in 7.5s")
+    kind = agent.classify_rate_limit(throttled)
+    assert kind[0] == "throttled" and 7.5 <= kind[1] <= 65, kind
+    other = RuntimeError("400 Bad Request: tool call validation failed")
+    assert agent.classify_rate_limit(other) == (None,)
+
+
+def test_oversized_request_trims_and_retries():
+    # Regression: a request larger than Groq's 8,000 tokens/minute
+    # free-tier limit used to fail 3 times (each retry re-sent the
+    # whole history plus a correction, making it bigger) and give
+    # up. Now the agent trims the history and retries, adding
+    # nothing, and the task completes.
+    import io
+    import types
+    from contextlib import redirect_stdout
+
+    calls = {"n": 0}
+
+    def flaky_call(messages, registry):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError(
+                'RateLimitError: GroqException - {"error":{"message":'
+                '"Request too large for model `openai/gpt-oss-120b` on '
+                'tokens per minute (TPM): Limit 8000, Requested 15766",'
+                '"code":"rate_limit_exceeded"}}')
+        return types.SimpleNamespace(content="done", tool_calls=None)
+
+    old_call, old_sleep = agent.call_model, agent.time.sleep
+    agent.call_model = flaky_call
+    agent.time.sleep = lambda s: None
+    try:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = agent.run_loop("say hello")
+        assert code == 0, buf.getvalue()
+        assert "trimming history" in buf.getvalue(), buf.getvalue()
+        assert "done" in buf.getvalue()
+    finally:
+        agent.call_model, agent.time.sleep = old_call, old_sleep
+
+
 def test_demo_runs_offline():
     proc = subprocess.run([sys.executable, "agent.py", "--demo"],
                           cwd=HERE, capture_output=True, text=True, timeout=60)
